@@ -7,6 +7,8 @@ from data_planetoid import planetoid_split_data
 from models import (
     Classifier,
     Holo,
+    PearlGCNProcessor,
+    PearlGINProcessor,
     PlanetoidEncoder,
     PowerMethod,
     ProductTupleEncoder,
@@ -39,10 +41,40 @@ class Config(Tap):
     """This corresponds to the f_t in the paper"""
     symmetry_breaking_model: Literal["power_method", "gnn"] = "power_method"
     power: int = 2
+    random_breakings: bool = False
+    """Ablation: replace Holo's one-hot node breakings with randn noise."""
+    random_dim: int = 1
+    """Dimension k of the per-node random vector when --random_breakings is set."""
+    random_breakings_mode: Literal["dense", "sparse_topk"] = "dense"
+    """'dense' = every node gets randn (original ablation). 'sparse_topk' = only the
+    top-M degree nodes get a random k-vector; non-selected nodes stay at 0."""
+    frozen_random_breakings: bool = False
+    """Freeze the random breakings tensor across forward passes. Sampled once on
+    first forward and registered as a buffer, so it persists in state_dict and
+    the adapted model sees the same random draw as pretraining."""
+    pearl_process: bool = False
+    """PEARL-style smoothing: run random breakings through a trainable GCN/GIN
+    over adj_t before concatenation. Requires --random_breakings."""
+    pearl_processor_type: Literal["gcn", "gin"] = "gcn"
+    """Backbone for the PEARL processor."""
+    pearl_n_layers: int = 4
+    """Number of GCN/GIN layers in the PEARL processor (paper REDDIT uses 4)."""
+    pearl_hidden_dim: int = 64
+    """Hidden dim inside the PEARL processor (paper default 64)."""
 
     seed: int = 42
     n_epochs: int = 1500
     lr: float = 0.01
+    weight_decay: float = -1.0
+    """Weight decay. If -1 (default), use paper rule: 5e-4 for node_pred, 0 for link_pred."""
+    adapt_mode: Literal["head_only", "tuple_head", "full"] = "head_only"
+    """Adapt phase freezing: head_only = train only mlp (paper/code default);
+    tuple_head = unfreeze tuple_encoder + mlp, keep GCN backbone frozen;
+    full = fine-tune everything."""
+    paper_optimizer: bool = False
+    """If set, build the optimizer exactly as upstream main_planetoid.py does:
+    node_pred scratch uses per-group WD (5e-4 on GCN+tuple encoder, 0 on MLP head);
+    all other paths (node_pred adapt, link_pred scratch/adapt) use WD=0."""
     batch_size: int = 2**20
 
     dataset_name: Literal["cora", "citeseer", "pubmed"] = "cora"
@@ -83,7 +115,9 @@ def main(cfg: Config):
         tuple_encoder = ProductTupleEncoder()
         in_dim = cfg.hidden_channels
     elif cfg.model == "holo":
-        in_dim = cfg.hidden_channels + 1
+        # one-hot contributes +1 channel; random-encoding contributes +random_dim
+        extra_channels = cfg.random_dim if cfg.random_breakings else 1
+        in_dim = cfg.hidden_channels + extra_channels
         if cfg.symmetry_breaking_model == "power_method":
             symmetry_breaking_model = PowerMethod(cfg.power, in_dim)
         elif cfg.symmetry_breaking_model == "gnn":
@@ -92,19 +126,43 @@ def main(cfg: Config):
             raise ValueError(
                 f"Unkown symmetry breaking model {cfg.symmetry_breaking_model}"
             )
+        pearl_processor = None
+        if cfg.pearl_process:
+            if not cfg.random_breakings:
+                raise ValueError("--pearl_process requires --random_breakings")
+            ProcessorCls = (
+                PearlGCNProcessor if cfg.pearl_processor_type == "gcn"
+                else PearlGINProcessor
+            )
+            pearl_processor = ProcessorCls(
+                dim=cfg.random_dim,
+                hidden_dim=cfg.pearl_hidden_dim,
+                n_layers=cfg.pearl_n_layers,
+            )
+        if (cfg.frozen_random_breakings or cfg.random_breakings_mode != "dense") and not cfg.random_breakings:
+            raise ValueError(
+                "--frozen_random_breakings and --random_breakings_mode!='dense' require --random_breakings"
+            )
         tuple_encoder = Holo(
             n_breakings=cfg.n_breakings,
             symmetry_breaking_model=symmetry_breaking_model,
+            random_breakings=cfg.random_breakings,
+            random_dim=cfg.random_dim,
+            pearl_processor=pearl_processor,
+            random_breakings_mode=cfg.random_breakings_mode,
+            frozen_random_breakings=cfg.frozen_random_breakings,
         )
     else:
         raise NotImplementedError()
+    # Paper's default is head-only adapt; tuple_head/full override for probing.
+    head_only = cfg.pretrained_path is not None and cfg.adapt_mode == "head_only"
     model = Classifier(
         data_encoder,
         tuple_encoder,
         in_dim=in_dim,
         out_dim=out_dim,
         linear_classifier=cfg.linear_classifier,
-        train_head_only=cfg.pretrained_path is not None,
+        train_head_only=head_only,
     )
     print(model)
     model = model.to(device)
@@ -121,32 +179,69 @@ def main(cfg: Config):
         mlp_keys = [key for key in my_dict if key.startswith("mlp")]
         for key in mlp_keys:
             my_dict.pop(key)
+        # Drop buffers whose shape no longer matches (e.g. sparse_topk frozen_breakings
+        # when pretrain/adapt adj_t produce different tied-topk expansions).
+        cur_state = model.state_dict()
+        for key in list(my_dict.keys()):
+            if key in cur_state and my_dict[key].shape != cur_state[key].shape:
+                print(f"dropping {key} from pretrained dict: shape {tuple(my_dict[key].shape)} != current {tuple(cur_state[key].shape)}")
+                my_dict.pop(key)
         load_out = model.load_state_dict(my_dict, strict=False)
+        allowed_missing = ("mlp", "frozen_breakings")
         assert len(load_out.unexpected_keys) == 0 and all(
-            [key.startswith("mlp") for key in load_out.missing_keys]
+            any(k.startswith(p) or k.endswith(p) for p in allowed_missing)
+            for k in load_out.missing_keys
         )
 
-    if cfg.pretrained_path is None and cfg.task == "node_pred":
-        optimizer = torch.optim.Adam(
-            [
-                dict(
-                    params=model.data_encoder.gnn_encoder.convs.parameters(),
-                    weight_decay=5e-4,
-                ),
-                dict(params=model.tuple_encoder.parameters(), weight_decay=5e-4),
-                dict(
-                    params=model.mlp.parameters(),
-                ),
-            ],
-            lr=cfg.lr,
-        )
+    # Paper (Appendix E.2, Planetoid): "For the node-level tasks, ... weight
+    # decay of 5e-4." Paper is silent on link tasks; default to 0. Override via
+    # --weight_decay (non-negative) for sweeps.
+    wd = cfg.weight_decay
+    if wd < 0:
+        wd = 5e-4 if cfg.task == "node_pred" else 0.0
+
+    if cfg.paper_optimizer:
+        # Upstream main_planetoid.py lines 129-149 verbatim: WD=5e-4 on GCN+tuple
+        # encoder for node_pred scratch, no WD on MLP head; WD=0 on everything else.
+        if cfg.pretrained_path is None and cfg.task == "node_pred":
+            optimizer = torch.optim.Adam(
+                [
+                    dict(params=model.data_encoder.gnn_encoder.convs.parameters(),
+                         weight_decay=5e-4),
+                    dict(params=model.tuple_encoder.parameters(), weight_decay=5e-4),
+                    dict(params=model.mlp.parameters()),
+                ],
+                lr=cfg.lr,
+            )
+        else:
+            parameters = (model.parameters() if cfg.pretrained_path is None
+                          else model.mlp.parameters())
+            optimizer = torch.optim.Adam(parameters, lr=cfg.lr)
+    elif cfg.pretrained_path is None:
+        # From-scratch: train everything with the chosen WD.
+        param_groups = [
+            dict(
+                params=model.data_encoder.gnn_encoder.convs.parameters(),
+                weight_decay=wd,
+            ),
+            dict(params=model.tuple_encoder.parameters(), weight_decay=wd),
+            dict(params=model.mlp.parameters(), weight_decay=wd),
+        ]
+        optimizer = torch.optim.Adam(param_groups, lr=cfg.lr)
     else:
-        parameters = (
-            model.parameters()
-            if cfg.pretrained_path is None
-            else model.mlp.parameters()
-        )
-        optimizer = torch.optim.Adam(parameters, lr=cfg.lr)
+        # Adapt: freezing follows adapt_mode. For tuple_head / full, also flip
+        # requires_grad on frozen modules so they produce no gradient signal.
+        if cfg.adapt_mode == "head_only":
+            trainable = list(model.mlp.parameters())
+        elif cfg.adapt_mode == "tuple_head":
+            for p in model.data_encoder.parameters():
+                p.requires_grad = False
+            trainable = list(model.tuple_encoder.parameters()) + list(model.mlp.parameters())
+        elif cfg.adapt_mode == "full":
+            trainable = list(model.parameters())
+        else:
+            raise ValueError(cfg.adapt_mode)
+        optimizer = torch.optim.Adam(trainable, lr=cfg.lr, weight_decay=wd)
 
     train_step = get_train_step(
         model, optimizer, loss_fn, sample_negatives=cfg.task == "link_pred"

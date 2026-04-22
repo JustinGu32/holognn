@@ -39,6 +39,69 @@ class SymmetryBreakingGNN(torch.nn.Module):
         return self.conv2(x, adj_t)
 
 
+class _PearlProcessorBase(torch.nn.Module):
+    """Shared backbone for PEARL-style processors.
+
+    Pre-projects dim -> hidden_dim, runs n_layers of graph-conv with batch norm
+    and residual skips (as in PEARL paper's implementation details), then
+    post-projects hidden_dim -> dim (shape-preserving).
+    Subclasses define `_make_layer(hidden_dim)`.
+    """
+
+    def __init__(self, dim, hidden_dim, n_layers, use_bn=True, use_residual=True):
+        super().__init__()
+        if n_layers < 1:
+            raise ValueError(f"n_layers must be >= 1, got {n_layers}")
+        self.pre = torch.nn.Linear(dim, hidden_dim)
+        self.post = torch.nn.Linear(hidden_dim, dim)
+        self.use_bn = use_bn
+        self.use_residual = use_residual
+        self.convs = torch.nn.ModuleList(
+            [self._make_layer(hidden_dim) for _ in range(n_layers)]
+        )
+        self.bns = torch.nn.ModuleList(
+            [torch.nn.BatchNorm1d(hidden_dim) if use_bn else torch.nn.Identity()
+             for _ in range(n_layers)]
+        )
+
+    def _make_layer(self, hidden_dim):
+        raise NotImplementedError
+
+    def forward(self, x, adj_t):
+        # x: (M, N, dim). Shape-preserving output: (M, N, dim).
+        h = self.pre(x)
+        for conv, bn in zip(self.convs, self.bns):
+            identity = h
+            h = conv(h, adj_t)
+            if self.use_bn:
+                shape = h.shape
+                h = bn(h.reshape(-1, shape[-1])).reshape(shape)
+            h = h.relu()
+            if self.use_residual:
+                h = h + identity
+        return self.post(h)
+
+
+class PearlGCNProcessor(_PearlProcessorBase):
+    """GCN-backbone PEARL processor."""
+
+    def _make_layer(self, hidden_dim):
+        return GCNConv(hidden_dim, hidden_dim, normalize=False)
+
+
+class PearlGINProcessor(_PearlProcessorBase):
+    """GIN-backbone PEARL processor. Each GINConv uses a 2-layer MLP."""
+
+    def _make_layer(self, hidden_dim):
+        from torch_geometric.nn import GINConv
+        mlp = torch.nn.Sequential(
+            torch.nn.Linear(hidden_dim, hidden_dim),
+            torch.nn.ReLU(),
+            torch.nn.Linear(hidden_dim, hidden_dim),
+        )
+        return GINConv(mlp, train_eps=True)
+
+
 class ProductTupleEncoder(torch.nn.Module):
     """A baseline tuple encoder that takes the element-wise product of node embeddings."""
 
@@ -81,10 +144,21 @@ class Classifier(torch.nn.Module):
 class Holo(torch.nn.Module):
     """The Holo-GNN tuple encoder using symmetry breaking."""
 
-    def __init__(self, *, n_breakings: int, symmetry_breaking_model):
+    def __init__(self, *, n_breakings: int, symmetry_breaking_model,
+                 random_breakings: bool = False, random_dim: int = 1,
+                 pearl_processor=None,
+                 random_breakings_mode: str = "dense",
+                 frozen_random_breakings: bool = False):
         super().__init__()
-        self.n_breakings = n_breakings
+        self.n_breakings = n_breakings  # acts as M in the random variant
         self.symmetry_breaking_model = symmetry_breaking_model
+        self.random_breakings = random_breakings
+        self.random_dim = random_dim  # k: dim of the per-node random vector
+        self.pearl_processor = pearl_processor  # optional nn.Module applied to raw randn
+        if random_breakings_mode not in ("dense", "sparse_topk"):
+            raise ValueError(f"random_breakings_mode must be 'dense' or 'sparse_topk', got {random_breakings_mode!r}")
+        self.random_breakings_mode = random_breakings_mode
+        self.frozen_random_breakings = frozen_random_breakings
 
         self.ln = torch.nn.LayerNorm(symmetry_breaking_model.out_dim)
 
@@ -92,17 +166,51 @@ class Holo(torch.nn.Module):
         node_degrees = adj_t.sum(-1)
         return tied_topk_indices(node_degrees, k=n_breakings)
 
-    def forward(self, X, adj_t, tuples_coo, group_idx=None):
-        break_node_indices = self.get_nodes_to_break(
-            adj_t, n_breakings=self.n_breakings
-        )
+    def _get_random_breakings(self, X, adj_t):
+        M, N, k = self.n_breakings, X.size(0), self.random_dim
+        if self.random_breakings_mode == "sparse_topk":
+            break_node_indices = self.get_nodes_to_break(adj_t, n_breakings=M)
+            L = break_node_indices.size(0)  # ≥ M when tied_topk expands the boundary
+            if self.frozen_random_breakings:
+                if not hasattr(self, "frozen_breakings"):
+                    vecs = torch.randn(L, 1, k, device=X.device, dtype=X.dtype)
+                    self.register_buffer("frozen_breakings", vecs)
+                random_vecs = self.frozen_breakings
+                if random_vecs.size(0) != L:
+                    # Pretrain and adapt adj_t differ in boundary ties; pad or truncate.
+                    buf_L = random_vecs.size(0)
+                    if L < buf_L:
+                        random_vecs = random_vecs[:L]
+                    else:
+                        extra = torch.randn(L - buf_L, 1, k, device=X.device, dtype=X.dtype)
+                        random_vecs = torch.cat([random_vecs, extra], dim=0)
+            else:
+                random_vecs = torch.randn(L, 1, k, device=X.device, dtype=X.dtype)
+            mask = F.one_hot(break_node_indices, N).unsqueeze(-1).to(X.dtype)  # (L, N, 1)
+            return mask * random_vecs  # (L, N, k), nonzero only at selected positions
+        # dense
+        if self.frozen_random_breakings:
+            if not hasattr(self, "frozen_breakings"):
+                vecs = torch.randn(M, N, k, device=X.device, dtype=X.dtype)
+                self.register_buffer("frozen_breakings", vecs)
+            return self.frozen_breakings
+        return torch.randn(M, N, k, device=X.device, dtype=X.dtype)
 
-        one_hot_breakings = F.one_hot(break_node_indices, X.size(0)).unsqueeze(-1)
+    def forward(self, X, adj_t, tuples_coo, group_idx=None):
+        if self.random_breakings:
+            breakings = self._get_random_breakings(X, adj_t)
+            if self.pearl_processor is not None:
+                breakings = self.pearl_processor(breakings, adj_t)
+        else:
+            break_node_indices = self.get_nodes_to_break(
+                adj_t, n_breakings=self.n_breakings
+            )
+            breakings = F.one_hot(break_node_indices, X.size(0)).unsqueeze(-1)
         holo_repr = self.symmetry_breaking_model(
             torch.cat(
                 (
-                    X.unsqueeze(0).repeat(one_hot_breakings.size(0), 1, 1),
-                    one_hot_breakings,
+                    X.unsqueeze(0).repeat(breakings.size(0), 1, 1),
+                    breakings,
                 ),
                 dim=-1,
             ),

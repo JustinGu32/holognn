@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.claude/
+data/
+reproduction_out/checkpoints/
+reproduction_out/wandb_runs/
+reproduction_out/*/checkpoints/
+reproduction_out/*/wandb_runs/
+reproduction_out/*/logs/
+reproduction_out/**/*.log
+reproduction_out/**/*.pt
+sanity_cora_mp_node.log
