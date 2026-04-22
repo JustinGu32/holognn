@@ -8,7 +8,7 @@
 ## TL;DR
 
 - **Reproduction:** I match the paper's transfer numbers within ±0.3pp on all 4 directions (Cora + CiteSeer, HoloGNN with M=8 one-hot breakings). Two node-classification pre-train numbers still trail paper by 1.6pp and 4.9pp.
-- **Sparse random vectors vs one-hot:** At equal tuning budget, the random variant is **statistically indistinguishable** from one-hot. On Cora, it gains +1.3pp on one direction and loses 1.7pp on the other. CiteSeer still running.
+- **Sparse random vectors vs one-hot:** At equal tuning budget, the two are **basically the same** — the Δ per direction ranges from −1.0pp to +1.3pp, which is within the seed-to-seed variance of the individual runs. No clear winner.
 
 ---
 
@@ -61,7 +61,7 @@ Transfer (pre-train on A, `head_only` adapt on B):
 
 In HoloGNN's Algorithm 2, each symmetry breaking is a **one-hot vector** picking out a single high-degree node. This ties the breakings to exact node identity: the same nodes must be selected at both pre-train and adapt time for the pretrained representation to remain meaningful. Replacing one-hot with a random vector loosens this dependency while preserving Algorithm 2's sparse, top-M structure.
 
-### Implementation (variant "4A")
+### Implementation
 
 In `models.py`, the one-hot branch of `Holo.forward`:
 
@@ -74,7 +74,7 @@ breakings = F.one_hot(break_node_indices, X.size(0)).unsqueeze(-1)   # shape (M,
 becomes:
 
 ```python
-# 4A: sparse_topk + per-pass random
+# sparse random: top-M mask + per-pass random vector
 M, N, k = self.n_breakings, X.size(0), self.random_dim
 break_node_indices = self.get_nodes_to_break(adj_t, n_breakings=M)   # top-M by degree
 L = break_node_indices.size(0)                                       # ≥ M on ties
@@ -93,31 +93,30 @@ Everything downstream in Algorithm 2 (the `symmetry_breaking_model` applied to t
 
 ### Other variants I tried
 
-Before settling on 4A, I tried three other ways of injecting randomness. All underperformed on transfer (numbers are mean Δ vs paper across the 4 transfer directions, best-of-best per seed):
+Before settling on the sparse random variant above, I tried three other ways of injecting randomness. All underperformed on transfer (numbers are mean Δ vs paper across the 4 transfer directions, best-of-best per seed):
 
 - **Dense + frozen** — breakings are `(M, N, k)` random vectors drawn once at init on all `N` nodes (no top-M mask), then held fixed. Δ ≈ **−6.7pp**. Dense random signal on every node washes out the degree-based selection that Algorithm 2 relies on.
 - **Dense + PEARL-processed** — same dense random breakings but passed through a GIN-based PEARL processor before being consumed by the symmetry-breaking model. Δ ≈ **−17.8pp**. The learned processor overfits the pre-training task, so the "positional encoding" it produces doesn't generalize when the head is swapped out for adapt.
-- **Sparse + frozen** — identical to 4A except the random vectors are sampled once at init and held fixed (no per-pass resampling). Δ ≈ **−0.5pp**, essentially tied with 4A. Per-pass resampling gives a small, consistent edge, which is why 4A is the one I'm carrying forward.
+- **Sparse + frozen** — identical to sparse random except the random vectors are sampled once at init and held fixed (no per-pass resampling). Δ ≈ **−0.5pp**, essentially tied with sparse random. Per-pass resampling gives a small, consistent edge, which is why the per-pass version is the one I'm carrying forward.
 
 ### Experiment
 
-For each of the 4 transfer directions, sweep 4A over `M ∈ {10, 20, 50, 100} × k ∈ {1, 4, 16, 64} × LR ∈ {0.05, 0.01, 0.005, 0.001, 0.0005}` = 240 runs per direction per seed. The one-hot baseline uses the same LR grid. Both use `head_only` adapt. For each seed, pick the best-val config → report test.
+For each of the 4 transfer directions, sweep the sparse random variant over `M ∈ {10, 20, 50, 100} × k ∈ {1, 4, 16, 64} × LR ∈ {0.05, 0.01, 0.005, 0.001, 0.0005}` = 240 runs per direction per seed. The one-hot baseline uses the same LR grid. Both use `head_only` adapt. For each seed, pick the best-val config → report test.
 
-### Results so far (Phase 5c sweep)
+### Results (all 4 directions complete)
 
-| cell | direction | 4A | one-hot (mine) | paper | 4A − one-hot |
-|---|---|---|---|---|---|
-| Cora / MP | node → link | 92.49±1.01 | 91.23 | 91.0 | **+1.26** |
-| Cora / MP | link → node | 78.90±0.37 | 80.57 | 80.5 | **−1.67** |
-| CiteSeer / GNN | node → link | — | 92.44 | 92.2 | pending |
-| CiteSeer / GNN | link → node | — | 69.27 | 69.0 | pending |
+| cell | direction | sparse random | one-hot (mine) | paper | Δ vs one-hot | Δ vs paper |
+|---|---|---|---|---|---|---|
+| Cora / MP | node → link | 92.49±1.01 | 91.23 | 91.0 | +1.26 | +1.49 |
+| Cora / MP | link → node | 79.57±0.54 | 80.57 | 80.5 | −1.00 | −0.93 |
+| CiteSeer / GNN | node → link | 93.46±0.57 | 92.44 | 92.2 | +1.02 | +1.26 |
+| CiteSeer / GNN | link → node | 69.80±0.90 | 69.27 | 69.0 | +0.53 | +0.80 |
 
-On Cora, 4A gains +1.3pp on one direction and loses 1.7pp on the other — net effect within noise, no consistent direction-of-effect. CiteSeer pending; I expect a similar outcome.
+The per-direction Δ ranges from −1.0pp to +1.3pp, which is within the seed-to-seed variance of the individual runs (see ± columns). **Read: the two methods are basically the same.** Replacing one-hot with sparse random vectors doesn't break transfer — nor does it systematically improve it.
 
 ---
 
 ## 4. Open items
 
-- **Phase 5c completion** — CiteSeer transfer directions (~1 hr GPU time remaining). Will finalize the random-vs-one-hot verdict.
 - **Residual pre-train gap** — ~1.6pp (Cora) and ~4.9pp (CiteSeer) on node_pred. Doesn't affect transfer; low priority.
-- **Codebase cleanup** — once 5c lands, collapse to two modes (one-hot and 4A sparse random), drop the dead variants I prototyped along the way (dense / frozen / PEARL-processed).
+- **Codebase cleanup** — collapse to two modes (one-hot and sparse random), drop the dead variants I prototyped along the way (dense / frozen / PEARL-processed).
