@@ -81,10 +81,13 @@ class Classifier(torch.nn.Module):
 class Holo(torch.nn.Module):
     """The Holo-GNN tuple encoder using symmetry breaking."""
 
-    def __init__(self, *, n_breakings: int, symmetry_breaking_model):
+    def __init__(self, *, n_breakings: int, symmetry_breaking_model,
+                 random_breakings: bool = False, random_dim: int = 1):
         super().__init__()
         self.n_breakings = n_breakings
         self.symmetry_breaking_model = symmetry_breaking_model
+        self.random_breakings = random_breakings
+        self.random_dim = random_dim
 
         self.ln = torch.nn.LayerNorm(symmetry_breaking_model.out_dim)
 
@@ -97,12 +100,22 @@ class Holo(torch.nn.Module):
             adj_t, n_breakings=self.n_breakings
         )
 
-        one_hot_breakings = F.one_hot(break_node_indices, X.size(0)).unsqueeze(-1)
+        if self.random_breakings:
+            # Sparse random variant: same top-M selection as one-hot, but the
+            # indicator scalar is replaced by a k-dim random vector redrawn every
+            # forward pass. Zero on all non-selected nodes.
+            L, N, k = break_node_indices.size(0), X.size(0), self.random_dim
+            mask = F.one_hot(break_node_indices, N).unsqueeze(-1).to(X.dtype)
+            random_vecs = torch.randn(L, 1, k, device=X.device, dtype=X.dtype)
+            breakings = mask * random_vecs
+        else:
+            breakings = F.one_hot(break_node_indices, X.size(0)).unsqueeze(-1)
+
         holo_repr = self.symmetry_breaking_model(
             torch.cat(
                 (
-                    X.unsqueeze(0).repeat(one_hot_breakings.size(0), 1, 1),
-                    one_hot_breakings,
+                    X.unsqueeze(0).repeat(breakings.size(0), 1, 1),
+                    breakings,
                 ),
                 dim=-1,
             ),

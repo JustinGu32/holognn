@@ -36,9 +36,19 @@ class Config(Tap):
     linear_classifier: bool = False
     dropout: float = 0.0
     n_breakings: int = 8
-    """This corresponds to the f_t in the paper"""
+    """This corresponds to the f_t in the paper. When --random_breakings is set,
+    this is the M used for the sparse top-M random mask."""
     symmetry_breaking_model: Literal["power_method", "gnn"] = "power_method"
     power: int = 2
+    random_breakings: bool = False
+    """If set, replace the one-hot indicator on top-M nodes with a k-dim random
+    vector redrawn every forward pass (see Holo.forward)."""
+    random_dim: int = 1
+    """Dimension k of the per-node random vector when --random_breakings is set."""
+    weight_decay: float = -1.0
+    """If >= 0, apply this weight decay uniformly to all trainable parameters,
+    overriding the upstream per-group scheme (WD=5e-4 on convs+tuple_encoder for
+    node_pred scratch, WD=0 elsewhere). Default -1 preserves upstream behavior."""
 
     seed: int = 42
     n_epochs: int = 1500
@@ -83,7 +93,8 @@ def main(cfg: Config):
         tuple_encoder = ProductTupleEncoder()
         in_dim = cfg.hidden_channels
     elif cfg.model == "holo":
-        in_dim = cfg.hidden_channels + 1
+        extra_channels = cfg.random_dim if cfg.random_breakings else 1
+        in_dim = cfg.hidden_channels + extra_channels
         if cfg.symmetry_breaking_model == "power_method":
             symmetry_breaking_model = PowerMethod(cfg.power, in_dim)
         elif cfg.symmetry_breaking_model == "gnn":
@@ -95,6 +106,8 @@ def main(cfg: Config):
         tuple_encoder = Holo(
             n_breakings=cfg.n_breakings,
             symmetry_breaking_model=symmetry_breaking_model,
+            random_breakings=cfg.random_breakings,
+            random_dim=cfg.random_dim,
         )
     else:
         raise NotImplementedError()
@@ -126,7 +139,15 @@ def main(cfg: Config):
             [key.startswith("mlp") for key in load_out.missing_keys]
         )
 
-    if cfg.pretrained_path is None and cfg.task == "node_pred":
+    if cfg.weight_decay >= 0:
+        # Uniform WD override — apply to all trainable parameters.
+        parameters = (
+            model.parameters()
+            if cfg.pretrained_path is None
+            else model.mlp.parameters()
+        )
+        optimizer = torch.optim.Adam(parameters, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    elif cfg.pretrained_path is None and cfg.task == "node_pred":
         optimizer = torch.optim.Adam(
             [
                 dict(
